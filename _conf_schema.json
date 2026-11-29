@@ -267,6 +267,7 @@
     },
     "personality_fallback":{
         "description":"对话未配置人格时是否回退到默认人格",
+        "hint":"仅用于旧版人格解析 API 不可用时的兼容路径；新版始终跟随 AstrBot 实际生效人格，显式无人格不会回退",
         "type":"bool",
         "default":false
     },
