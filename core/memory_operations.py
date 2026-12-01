@@ -1272,57 +1272,57 @@ async def _check_rag_prerequisites(plugin: "Mnemosyne") -> bool:
     return True
 
 
-async def _get_persona_id(plugin: "Mnemosyne", event: AstrMessageEvent) -> str | None:
-    """
-    获取当前会话的人格 ID。
-
-    Args:
-        plugin: Mnemosyne 插件实例。
-        event: 消息事件。
-
-    Returns:
-        人格 ID 字符串，如果没有人格或发生错误则为 None。
-    """
-    # logger = plugin.logger
-    # 获取 conversation_id 用于获取人格配置
-    conversation_id = (
-        await plugin.context.conversation_manager.get_curr_conversation_id(
-            event.unified_msg_origin
+async def _get_persona_id(plugin: "Mnemosyne", event: AstrMessageEvent) -> str:
+    """解析实际生效的人格，供记忆写入和检索共同使用。"""
+    umo = event.unified_msg_origin
+    placeholder = plugin.config.get("default_persona_id_on_none", DEFAULT_PERSONA_ON_NONE)
+    try:
+        conversation_manager = plugin.context.conversation_manager
+        conversation_id = await conversation_manager.get_curr_conversation_id(umo)
+        conversation = (
+            await conversation_manager.get_conversation(umo, str(conversation_id))
+            if conversation_id is not None
+            else None
         )
-    )
-    conversation = await plugin.context.conversation_manager.get_conversation(
-        event.unified_msg_origin, str(conversation_id)
-    )
-    persona_id = conversation.persona_id if conversation else None
-
-    if not persona_id or persona_id == "[%None]":
-        if plugin.config.get("personality_fallback", False):
-            # 尝试获取默认人格
-            try:
-                fallback_id = (
-                    (plugin.context.get_config(event.unified_msg_origin) or {})
-                    .get("provider_settings", {})
-                    .get("default_personality", DEFAULT_PERSONA_ON_NONE)
+        conversation_persona_id = conversation.persona_id if conversation else None
+        persona_manager = getattr(plugin.context, "persona_manager", None)
+        resolver = getattr(persona_manager, "resolve_selected_persona", None)
+        if callable(resolver):
+            config = plugin.context.get_config(umo) or {}
+            # None 可能表示继承默认人格，不能只按 conversation.persona_id 判断。
+            persona_id, persona, _, webchat_default = await resolver(
+                umo=umo,
+                conversation_persona_id=conversation_persona_id,
+                platform_name=event.get_platform_name(),
+                provider_settings=config.get("provider_settings", {}),
+            )
+            if (
+                persona_id
+                and persona_id != "[%None]"
+                and not persona
+                and not webchat_default
+            ):
+                logger.warning(
+                    f"人格解析返回 ID {persona_id!r} 但未找到人格对象 (session={umo})，保留该 ID 隔离记忆。"
                 )
-                if not fallback_id or fallback_id == "[%None]":
-                    fallback_id = DEFAULT_PERSONA_ON_NONE
-                message = f"当前会话 (ID: {event.unified_msg_origin}) 未配置人格，将使用默认人格 '{fallback_id}' 进行记忆操作（如果启用人格过滤）。"
-            except Exception as e:
-                logger.error(f"获取默认人格失败: {e}，回退到占位符")
-                fallback_id = DEFAULT_PERSONA_ON_NONE
-                message = f"当前会话 (ID: {event.unified_msg_origin}) 未配置人格，将使用占位符 '{fallback_id}' 进行记忆操作（如果启用人格过滤）。"
         else:
-            # 不使用默认人格，避免记忆错乱
-            fallback_id = DEFAULT_PERSONA_ON_NONE
-            message = f"当前会话 (ID: {event.unified_msg_origin}) 未配置人格，将使用占位符 '{fallback_id}' 进行记忆操作（如果启用人格过滤）。"
+            # 仅在新 API 不存在时保留旧版配置兼容路径；API 执行失败不降级。
+            logger.warning(f"人格解析 API 不可用 (session={umo})，使用旧版配置兼容路径。")
+            persona_id = conversation_persona_id
+            if persona_id is None and plugin.config.get("personality_fallback", False):
+                config = plugin.context.get_config(umo) or {}
+                persona_id = config.get("provider_settings", {}).get("default_personality")
 
-        logger.warning(message)
-
-        if plugin.config.get("use_personality_filtering", False):
-            persona_id = fallback_id
-        else:
-            persona_id = None
-    return persona_id
+        if not persona_id or persona_id == "[%None]":
+            logger.debug(
+                f"当前无生效人格 (session={umo}, persona_id={persona_id!r})，记忆使用 {placeholder!r}。"
+            )
+            return placeholder
+        logger.debug(f"记忆人格解析: session={umo}, persona_id={persona_id!r}")
+        return persona_id
+    except Exception:
+        logger.exception(f"记忆人格解析失败 (session={umo})，中止当前记忆操作。")
+        raise
 
 
 DEFAULT_SUMMARY_MAX_CONCURRENCY = 2
