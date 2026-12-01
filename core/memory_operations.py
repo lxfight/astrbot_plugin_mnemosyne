@@ -5,6 +5,7 @@ Mnemosyne 插件核心记忆操作逻辑
 
 import asyncio
 import hashlib
+import inspect
 import re
 import time
 from collections import OrderedDict
@@ -1272,30 +1273,85 @@ async def _check_rag_prerequisites(plugin: "Mnemosyne") -> bool:
     return True
 
 
+def _get_conversation_manager(context: Any) -> Any:
+    """兼容 AstrBot 4.30 (context.conversations) 与旧版 (context.conversation_manager)。"""
+    if context is None:
+        return None
+    try:
+        own_attrs = vars(context)
+    except TypeError:
+        own_attrs = None
+    if own_attrs is not None:
+        if "conversations" in own_attrs and own_attrs["conversations"] is not None:
+            return own_attrs["conversations"]
+        if (
+            "conversation_manager" in own_attrs
+            and own_attrs["conversation_manager"] is not None
+        ):
+            return own_attrs["conversation_manager"]
+    return getattr(context, "conversations", None) or getattr(
+        context, "conversation_manager", None
+    )
+
+
+def _resolver_accepts_legacy_kwargs(resolver: Any) -> tuple[bool, bool]:
+    """检测 resolve_selected_persona 是否接受 4.29 的 conversation_persona_id / provider_settings。"""
+    try:
+        params = inspect.signature(resolver).parameters
+    except (TypeError, ValueError):
+        return True, True
+    has_var_kw = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    return (
+        has_var_kw or "conversation_persona_id" in params,
+        has_var_kw or "provider_settings" in params,
+    )
+
+
 async def _get_persona_id(plugin: "Mnemosyne", event: AstrMessageEvent) -> str:
-    """解析实际生效的人格，供记忆写入和检索共同使用。"""
+    """解析实际生效的人格，供记忆写入和检索共同使用（兼容 AstrBot 4.29 与 4.30+）。"""
     umo = event.unified_msg_origin
     placeholder = plugin.config.get("default_persona_id_on_none", DEFAULT_PERSONA_ON_NONE)
     try:
-        conversation_manager = plugin.context.conversation_manager
-        conversation_id = await conversation_manager.get_curr_conversation_id(umo)
-        conversation = (
-            await conversation_manager.get_conversation(umo, str(conversation_id))
-            if conversation_id is not None
-            else None
-        )
-        conversation_persona_id = conversation.persona_id if conversation else None
         persona_manager = getattr(plugin.context, "persona_manager", None)
         resolver = getattr(persona_manager, "resolve_selected_persona", None)
         if callable(resolver):
-            config = plugin.context.get_config(umo) or {}
-            # None 可能表示继承默认人格，不能只按 conversation.persona_id 判断。
-            persona_id, persona, _, webchat_default = await resolver(
-                umo=umo,
-                conversation_persona_id=conversation_persona_id,
-                platform_name=event.get_platform_name(),
-                provider_settings=config.get("provider_settings", {}),
+            accepts_conv_persona, accepts_provider_settings = (
+                _resolver_accepts_legacy_kwargs(resolver)
             )
+            call_kwargs: dict[str, Any] = {
+                "umo": umo,
+                "platform_name": event.get_platform_name(),
+            }
+            if accepts_conv_persona:
+                conversation_manager = _get_conversation_manager(plugin.context)
+                conversation_id = (
+                    await conversation_manager.get_curr_conversation_id(umo)
+                    if conversation_manager is not None
+                    else None
+                )
+                conversation = (
+                    await conversation_manager.get_conversation(
+                        umo, str(conversation_id)
+                    )
+                    if conversation_id is not None and conversation_manager is not None
+                    else None
+                )
+                call_kwargs["conversation_persona_id"] = (
+                    conversation.persona_id if conversation else None
+                )
+            if accepts_provider_settings:
+                config = plugin.context.get_config(umo) or {}
+                call_kwargs["provider_settings"] = config.get("provider_settings", {})
+
+            # AstrBot 4.30 返回 3 元组 (persona_id, persona, webchat_default)；
+            # AstrBot 4.29 返回 4 元组 (persona_id, persona, force_applied, webchat_default)。
+            resolved = await resolver(**call_kwargs)
+            if len(resolved) == 3:
+                persona_id, persona, webchat_default = resolved
+            else:
+                persona_id, persona, _, webchat_default = resolved
             if (
                 persona_id
                 and persona_id != "[%None]"
@@ -1308,10 +1364,32 @@ async def _get_persona_id(plugin: "Mnemosyne", event: AstrMessageEvent) -> str:
         else:
             # 仅在新 API 不存在时保留旧版配置兼容路径；API 执行失败不降级。
             logger.warning(f"人格解析 API 不可用 (session={umo})，使用旧版配置兼容路径。")
-            persona_id = conversation_persona_id
+            conversation_manager = _get_conversation_manager(plugin.context)
+            conversation_id = (
+                await conversation_manager.get_curr_conversation_id(umo)
+                if conversation_manager is not None
+                else None
+            )
+            conversation = (
+                await conversation_manager.get_conversation(umo, str(conversation_id))
+                if conversation_id is not None and conversation_manager is not None
+                else None
+            )
+            persona_id = conversation.persona_id if conversation else None
             if persona_id is None and plugin.config.get("personality_fallback", False):
                 config = plugin.context.get_config(umo) or {}
-                persona_id = config.get("provider_settings", {}).get("default_personality")
+                agent_cfg = config.get("agent")
+                if isinstance(agent_cfg, dict):
+                    runner_cfg = agent_cfg.get("config") or {}
+                    persona_id = (
+                        (runner_cfg.get("persona") or {}).get("persona_id")
+                        if agent_cfg.get("runtime") == "astrbot"
+                        else runner_cfg.get("persona_id")
+                    )
+                else:
+                    persona_id = config.get("provider_settings", {}).get(
+                        "default_personality"
+                    )
 
         if not persona_id or persona_id == "[%None]":
             logger.debug(
@@ -1848,7 +1926,10 @@ def _inject_via_extra_user_parts(
     try:
         parts = getattr(req, "extra_user_content_parts", None)
         if parts is not None:
-            from astrbot.core.agent.message import TextPart
+            try:
+                from astrbot.api.agents import TextPart
+            except ImportError:  # pragma: no cover - AstrBot < 4.30
+                from astrbot.core.agent.message import TextPart
 
             part = TextPart(text=long_memory)
             _mark_content_part_as_temp(part)

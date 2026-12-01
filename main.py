@@ -624,6 +624,14 @@ class Mnemosyne(Star):
         try:
             if self._is_memory_disabled_for_event(event):
                 return
+            platform_name = (
+                event.get_platform_name()
+                if callable(getattr(event, "get_platform_name", None))
+                else ""
+            )
+            if getattr(event, "event_kind", "") == "agent_wakeup" or platform_name == "cron":
+                logger.debug("检测到合成唤醒/定时任务事件，跳过记忆计数与总结。")
+                return
 
             result = memory_operations.handle_on_llm_resp(self, event, resp)
             # 检查返回值是否是可等待对象，如果不是则直接返回

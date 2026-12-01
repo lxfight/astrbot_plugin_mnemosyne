@@ -1,7 +1,7 @@
 // Mnemosyne 管理面板 — AstrBot Plugin Views
 // 通过 Bridge SDK 与仪表盘通信
 
-const bridge = window.AstrBotPluginView;
+const bridge = window.AstrBotPluginView || window.AstrBotPluginPage;
 
 function createIconElement(name, className = '') {
     const safeName = String(name).replace(/[^a-z0-9-]/gi, '');
@@ -99,8 +99,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     const context = await bridge.ready();
     console.log('Bridge 就绪:', context);
 
-    // 初始化主题（沙箱兼容）
-    initTheme();
+    // 初始化主题（沙箱兼容，并跟随 AstrBot 4.30 宿主主题色与深浅模式）
+    initTheme(context);
+    if (typeof bridge.onContext === 'function') {
+        bridge.onContext((nextCtx) => applyHostTheme(nextCtx));
+    }
 
     // 设置导航
     setupNavigation();
@@ -116,10 +119,46 @@ document.addEventListener('DOMContentLoaded', async () => {
 
 // ==================== 主题管理 ====================
 
-function initTheme() {
-    const savedTheme = safeGetItem('theme', 'light');
-    document.documentElement.setAttribute('data-theme', savedTheme);
-    updateThemeToggleUI(savedTheme);
+function normalizeHexColor(value) {
+    if (typeof value !== 'string') return '';
+    const trimmed = value.trim();
+    if (/^#[0-9a-f]{6}$/i.test(trimmed)) return trimmed;
+    if (/^#[0-9a-f]{3}$/i.test(trimmed)) {
+        return `#${trimmed[1]}${trimmed[1]}${trimmed[2]}${trimmed[2]}${trimmed[3]}${trimmed[3]}`;
+    }
+    return '';
+}
+
+function applyHostTheme(context) {
+    if (!context || typeof context !== 'object') return;
+    const savedTheme = safeGetItem('theme', null);
+    if (!savedTheme && typeof context.isDark === 'boolean') {
+        const nextTheme = context.isDark ? 'dark' : 'light';
+        document.documentElement.setAttribute('data-theme', nextTheme);
+        updateThemeToggleUI(nextTheme);
+        AppState.memoryField?.refreshPalette();
+    }
+    if (context.themeColors && typeof context.themeColors === 'object') {
+        const rootStyle = document.documentElement.style;
+        const primary = normalizeHexColor(context.themeColors.primary);
+        if (primary) {
+            rootStyle.setProperty('--violet', primary);
+            rootStyle.setProperty('--primary-color', primary);
+        } else {
+            rootStyle.removeProperty('--violet');
+            rootStyle.removeProperty('--primary-color');
+        }
+    }
+}
+
+function initTheme(initialContext) {
+    const savedTheme = safeGetItem('theme', null);
+    const defaultTheme = savedTheme || (initialContext && typeof initialContext.isDark === 'boolean'
+        ? (initialContext.isDark ? 'dark' : 'light')
+        : 'light');
+    document.documentElement.setAttribute('data-theme', defaultTheme);
+    updateThemeToggleUI(defaultTheme);
+    applyHostTheme(initialContext);
 
     const toggleBtn = document.getElementById('theme-toggle-btn');
     if (toggleBtn) {
